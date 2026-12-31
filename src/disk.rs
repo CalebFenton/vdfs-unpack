@@ -26,22 +26,36 @@ pub const VDFS4_EXTENTS_TREE_INO: u64 = 5;
 pub const VDFS4_XATTR_TREE_INO: u64 = 7;
 
 pub const VDFS4_CHUNK_FLAG_UNCOMPR: u16 = 0x1;
+pub const VDFS4_CHUNK_FLAG_ENCRYPTED: u16 = 0x2;
 
 pub const VDFS4_INLINE_DATA_FILE: u32 = 1 << 19;
 pub const VDFS4_COMPRESSED_FILE: u32 = 1 << 13;
 pub const VDFS4_COMP_INLINE_DATA_FILE: u32 = 1 << 20;
 
-// The compressed file descriptor magic is stored as:
-//   magic[0] = VDFS4_COMPR_DESCR_START ('C'), magic[1..4] = compression name
-// i.e. "CZip", "CGzp", "CLzo", "CZst".
+// Descriptor magic is <auth-prefix><compression-name>, e.g. "CZip" or "hZip".
 pub const VDFS4_COMPR_DESCR_START: u8 = b'C';
+pub const VDFS4_MD5_AUTH: u8 = b'I';
+pub const VDFS4_SHA1_AUTH: u8 = b'H';
+pub const VDFS4_SHA256_AUTH: u8 = b'h';
+
+pub const VDFS4_MD5_HASH_LEN: usize = 16;
+pub const VDFS4_SHA1_HASH_LEN: usize = 20;
+pub const VDFS4_SHA256_HASH_LEN: usize = 32;
+
+pub const VDFS4_SIGN_NONE: u8 = 0;
+pub const VDFS4_SIGN_RSA1024: u8 = 1;
+pub const VDFS4_SIGN_RSA2048: u8 = 2;
+
+pub const VDFS4_RSA1024_SIGN_LEN: usize = 128;
+pub const VDFS4_RSA2048_SIGN_LEN: usize = 256;
+
 pub const VDFS4_COMPR_ZIP_FILE_DESCR_MAGIC: &[u8; 3] = b"Zip";
 pub const VDFS4_COMPR_GZIP_FILE_DESCR_MAGIC: &[u8; 3] = b"Gzp";
 pub const VDFS4_COMPR_LZO_FILE_DESCR_MAGIC: &[u8; 3] = b"Lzo";
 pub const VDFS4_COMPR_ZSTD_FILE_DESCR_MAGIC: &[u8; 3] = b"Zst";
 
-pub const VDFS4_COMPR_FILE_DESC_LEN_06: usize = 5 * 8; // 40 bytes (layout ver 06)
-pub const VDFS4_COMPR_FILE_DESC_LEN_05: usize = 4 * 8; // 32 bytes (layout ver 05)
+pub const VDFS4_COMPR_FILE_DESC_LEN_06: usize = 5 * 8;
+pub const VDFS4_COMPR_FILE_DESC_LEN_05: usize = 4 * 8;
 pub const VDFS4_COMPR_LAYOUT_VER_05: u16 = 0x0005;
 pub const VDFS4_COMPR_LAYOUT_VER_06: u16 = 0x0006;
 

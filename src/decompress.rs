@@ -1,11 +1,12 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::io::Read;
 
 use crate::disk::*;
+use crate::extents::{extents_read_data, extents_resolve_fork};
 use crate::reader::ImageReader;
-use crate::extents::{extents_resolve_fork, extents_read_data};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum ComprType {
     Zlib,
     Gzip,
@@ -13,24 +14,20 @@ enum ComprType {
     Zstd,
 }
 
-/// Returns true if the catalog record flags indicate a compressed file.
-/// VDFS4 uses the VDFS4_COMPRESSED_FILE (bit 13) inode flag for extent-based
-/// compressed files (descriptor at the tail of the fork data).
+struct CompDescriptor {
+    offset: usize,
+    auth_prefix: u8,
+    sign_type: u8,
+    compr_type: ComprType,
+    extents_num: usize,
+    unpacked_size: u64,
+}
+
 pub fn is_compressed_file(flags: u32) -> bool {
     flags & VDFS4_COMPRESSED_FILE != 0
 }
 
-/// Map a magic to a compression type. For inline compressed data the magic is
-/// the bare 3-char name ("Zip", ...); for the on-disk descriptor it is stored
-/// as <prefix-byte>"Zip" (e.g. "hZip") with the name at bytes [1..4].
-fn detect_compr_type(magic: &[u8]) -> Option<ComprType> {
-    let name: &[u8] = if magic.len() >= 4 {
-        &magic[1..4]
-    } else if magic.len() >= 3 {
-        &magic[..3]
-    } else {
-        return None;
-    };
+fn detect_compr_type(name: &[u8]) -> Option<ComprType> {
     match name {
         b"Zip" => Some(ComprType::Zlib),
         b"Gzp" => Some(ComprType::Gzip),
@@ -41,69 +38,160 @@ fn detect_compr_type(magic: &[u8]) -> Option<ComprType> {
 }
 
 fn decompress_with(data: &[u8], ctype: ComprType) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
     match ctype {
         ComprType::Zlib => {
-            let mut decoder = flate2::read::ZlibDecoder::new(data);
-            let mut output = Vec::new();
-            std::io::Read::read_to_end(&mut decoder, &mut output)
+            flate2::read::ZlibDecoder::new(data)
+                .read_to_end(&mut output)
                 .context("zlib decompression failed")?;
-            Ok(output)
         }
         ComprType::Gzip => {
-            let mut decoder = flate2::read::GzDecoder::new(data);
-            let mut output = Vec::new();
-            std::io::Read::read_to_end(&mut decoder, &mut output)
+            flate2::read::GzDecoder::new(data)
+                .read_to_end(&mut output)
                 .context("gzip decompression failed")?;
-            Ok(output)
         }
         ComprType::Zstd => {
-            let mut decoder = zstd::stream::read::Decoder::new(data)
-                .context("zstd decoder init failed")?;
-            let mut output = Vec::new();
-            std::io::Read::read_to_end(&mut decoder, &mut output)
+            zstd::stream::read::Decoder::new(data)
+                .context("zstd decoder init failed")?
+                .read_to_end(&mut output)
                 .context("zstd decompression failed")?;
-            Ok(output)
         }
-        ComprType::Lzo => {
-            bail!("LZO decompression is not supported by this build");
-        }
+        ComprType::Lzo => bail!("LZO decompression is not supported by this build"),
     }
+    Ok(output)
 }
 
-/// True if the 4 descriptor-magic bytes form a valid compressed descriptor:
-/// byte[0] is an arbitrary prefix, bytes[1..4] are the compression name.
-fn valid_comp_descr_magic(m: &[u8; 4]) -> bool {
-    matches!(&m[1..4], b"Zip" | b"Gzp" | b"Lzo" | b"Zst")
+// Both descriptor layouts end with the same 32-byte tail starting at `magic`.
+// Layout 06 prepends 7 reserved bytes and `sign_type`; layout 05 omits them
+// and assumes RSA-1024 when authenticated (HinTak/vdfs-tools lib/decompress.c).
+fn parse_descriptor(data: &[u8]) -> Result<CompDescriptor> {
+    if data.len() < VDFS4_COMPR_FILE_DESC_LEN_05 {
+        bail!(
+            "compressed blob too small for descriptor ({} bytes)",
+            data.len()
+        );
+    }
+
+    let tail = &data[data.len() - VDFS4_COMPR_FILE_DESC_LEN_05..];
+    let auth_prefix = tail[0];
+    let compr_type =
+        detect_compr_type(&tail[1..4]).context("unknown compression type in descriptor")?;
+    let extents_num = read_u16_le(tail, 4) as usize;
+    let layout_version = read_u16_le(tail, 6);
+    let unpacked_size = read_u64_le(tail, 8);
+
+    let (offset, sign_type) = match layout_version {
+        VDFS4_COMPR_LAYOUT_VER_06 => {
+            let offset = data
+                .len()
+                .checked_sub(VDFS4_COMPR_FILE_DESC_LEN_06)
+                .context("compressed blob too small for layout 06 descriptor")?;
+            (offset, data[offset + 7])
+        }
+        VDFS4_COMPR_LAYOUT_VER_05 => (
+            data.len() - VDFS4_COMPR_FILE_DESC_LEN_05,
+            VDFS4_SIGN_RSA1024,
+        ),
+        other => bail!("unsupported compressed file layout version: {other:#06x}"),
+    };
+
+    Ok(CompDescriptor {
+        offset,
+        auth_prefix,
+        sign_type,
+        compr_type,
+        extents_num,
+        unpacked_size,
+    })
 }
 
-/// Locate the compressed file descriptor within the compressed blob.
-/// The descriptor sits at the very tail (right before any optional auth
-/// trailer), and is identified by its 3-char compression name plus a sane
-/// layout version. Returns the byte offset of the descriptor start.
-fn find_descriptor(data: &[u8]) -> Option<usize> {
-    let name_ok = |c: usize| -> bool {
-        if c + 12 > data.len() {
-            return false;
-        }
-        matches!(&data[c + 9..c + 12], b"Zip" | b"Gzp" | b"Lzo" | b"Zst")
+// Authenticated blobs place one digest per extent plus one file digest,
+// followed by an optional RSA signature, between the extent table and the
+// descriptor.
+fn auth_trailer_len(auth_prefix: u8, sign_type: u8, extents_num: usize) -> Result<usize> {
+    let hash_len = match auth_prefix {
+        VDFS4_COMPR_DESCR_START => return Ok(0),
+        VDFS4_MD5_AUTH => VDFS4_MD5_HASH_LEN,
+        VDFS4_SHA1_AUTH => VDFS4_SHA1_HASH_LEN,
+        VDFS4_SHA256_AUTH => VDFS4_SHA256_HASH_LEN,
+        other => bail!("unknown compressed file authentication prefix: {other:#04x}"),
     };
-    let layout_ok = |c: usize| -> bool {
-        if c + 16 > data.len() {
-            return false;
-        }
-        let v = u16::from_le_bytes([data[c + 14], data[c + 15]]);
-        v == VDFS4_COMPR_LAYOUT_VER_05 || v == VDFS4_COMPR_LAYOUT_VER_06
+    let sign_len = match sign_type {
+        VDFS4_SIGN_NONE => 0,
+        VDFS4_SIGN_RSA1024 => VDFS4_RSA1024_SIGN_LEN,
+        VDFS4_SIGN_RSA2048 => VDFS4_RSA2048_SIGN_LEN,
+        other => bail!("unknown compressed file signature type: {other}"),
     };
+    extents_num
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(hash_len))
+        .and_then(|hashes| hashes.checked_add(sign_len))
+        .context("compressed file authentication table size overflow")
+}
 
-    for &size in &[VDFS4_COMPR_FILE_DESC_LEN_06, VDFS4_COMPR_FILE_DESC_LEN_05] {
-        if data.len() >= size {
-            let c = data.len() - size;
-            if name_ok(c) && layout_ok(c) {
-                return Some(c);
-            }
+// Extent-based compressed blob layout:
+//   [chunk data][comp_extent table][hashes + signature (if authenticated)][descriptor]
+// Extent `start` is a byte offset within this blob, and table order is the
+// logical chunk order rather than file-offset order.
+fn decompress_blob(data: &[u8]) -> Result<Vec<u8>> {
+    let descr = parse_descriptor(data)?;
+    let auth_len = auth_trailer_len(descr.auth_prefix, descr.sign_type, descr.extents_num)?;
+
+    let extent_size = std::mem::size_of::<Vdfs4CompExtent>();
+    let table_size = descr
+        .extents_num
+        .checked_mul(extent_size)
+        .context("compressed extent table size overflow")?;
+    let table_offset = descr
+        .offset
+        .checked_sub(auth_len)
+        .and_then(|end| end.checked_sub(table_size))
+        .context("compressed extent table lies outside file data")?;
+
+    let mut result = Vec::new();
+    for i in 0..descr.extents_num {
+        let off = table_offset + i * extent_size;
+        let flags = read_u16_le(data, off + 2);
+        let chunk_len = read_u32_le(data, off + 4) as usize;
+        let start = usize::try_from(read_u64_le(data, off + 8))
+            .with_context(|| format!("compressed extent #{i} start offset overflows usize"))?;
+
+        if chunk_len == 0 {
+            continue;
+        }
+        if flags & VDFS4_CHUNK_FLAG_ENCRYPTED != 0 {
+            bail!("compressed extent #{i} is encrypted; decryption is not supported");
+        }
+
+        let end = start
+            .checked_add(chunk_len)
+            .filter(|&end| end <= table_offset)
+            .with_context(|| {
+                format!(
+                    "compressed extent #{i} out of bounds (start={start:#x}, len={chunk_len}, data_area={table_offset:#x})"
+                )
+            })?;
+        let chunk = &data[start..end];
+
+        if flags & VDFS4_CHUNK_FLAG_UNCOMPR != 0 {
+            result.extend_from_slice(chunk);
+        } else {
+            let decompressed = decompress_with(chunk, descr.compr_type).with_context(|| {
+                format!("decompressing extent #{i} (start={start:#x}, len={chunk_len})")
+            })?;
+            result.extend_from_slice(&decompressed);
         }
     }
-    None
+
+    if result.len() as u64 != descr.unpacked_size {
+        bail!(
+            "decompressed size mismatch: expected {} bytes, got {}",
+            descr.unpacked_size,
+            result.len()
+        );
+    }
+
+    Ok(result)
 }
 
 pub fn decompress_file(
@@ -113,100 +201,246 @@ pub fn decompress_file(
     overflow: &HashMap<u64, Vec<(u64, Vdfs4Extent)>>,
 ) -> Result<Vec<u8>> {
     if fork.total_blocks_count == 0 {
-        // Inline compressed data: vdfs4_comp_inline_data layout is
-        // comp_type[3], comp_size (1 byte), data[]. fork.size_in_bytes holds
-        // the *uncompressed* size (the file's i_size).
-        let ctype = detect_compr_type(&fork.data[0..3])
-            .context("unknown inline compression type")?;
+        // Inline compressed forks store [comp_type: 3][comp_size: 1][payload]
+        // in fork.data, and fork.size_in_bytes holds the uncompressed size.
+        let ctype =
+            detect_compr_type(&fork.data[0..3]).context("unknown inline compression type")?;
         let comp_size = fork.data[3] as usize;
         let end = (4 + comp_size).min(fork.data.len());
-        let compressed = &fork.data[4..end];
-        let result = decompress_with(compressed, ctype)?;
-        let file_size = fork.size_in_bytes as usize;
-        return Ok(result.into_iter().take(file_size).collect());
+        let mut result = decompress_with(&fork.data[4..end], ctype)?;
+        result.truncate(fork.size_in_bytes as usize);
+        return Ok(result);
     }
 
-    // Extent-based compressed file. fork.size_in_bytes holds the COMPRESSED
-    // size (comp_size); the fork's extents point at that blob in the image.
-    // The blob layout is: [compressed chunks][comp_extent table][descriptor].
-    // Each vdfs4_comp_extent.start is a byte offset WITHIN this blob.
+    // For extent-based compressed forks, fork.size_in_bytes is the compressed blob size.
     let comp_total = fork.size_in_bytes;
     let extents = extents_resolve_fork(fork, comp_total, overflow, object_id)?;
     if extents.is_empty() {
-        bail!("Compressed file has no extents");
+        bail!("compressed file has no extents");
     }
     let data = extents_read_data(reader, &extents, 0, comp_total)?;
+    decompress_blob(&data)
+}
 
-    let descr_offset = match find_descriptor(&data) {
-        Some(o) => o,
-        None => {
-            let n = data.len();
-            let tail = &data[n.saturating_sub(48)..];
-            eprintln!(
-                "DBG descr-not-found len={} tail={:?}",
-                n, tail
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    fn zlib_compress(input: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(input).expect("zlib write");
+        enc.finish().expect("zlib finish")
+    }
+
+    fn build_blob(
+        auth_prefix: u8,
+        layout_version: u16,
+        sign_type: u8,
+        auth_trailer_bytes: usize,
+        unpacked_size: u64,
+        chunks: &[(&[u8], u16)],
+        reverse_table_order: bool,
+    ) -> Vec<u8> {
+        let mut blob = Vec::new();
+        let mut extents = Vec::with_capacity(chunks.len());
+        for &(payload, flags) in chunks {
+            let start = blob.len() as u64;
+            blob.extend_from_slice(payload);
+            extents.push((flags, payload.len() as u32, start));
+        }
+        if reverse_table_order {
+            extents.reverse();
+        }
+        for (flags, len_bytes, start) in extents {
+            blob.extend_from_slice(b"XT");
+            blob.extend_from_slice(&flags.to_le_bytes());
+            blob.extend_from_slice(&len_bytes.to_le_bytes());
+            blob.extend_from_slice(&start.to_le_bytes());
+        }
+
+        blob.resize(blob.len() + auth_trailer_bytes, 0xAA);
+
+        if layout_version == VDFS4_COMPR_LAYOUT_VER_06 {
+            blob.extend_from_slice(&[0u8; 7]);
+            blob.push(sign_type);
+        }
+        blob.push(auth_prefix);
+        blob.extend_from_slice(b"Zip");
+        blob.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
+        blob.extend_from_slice(&layout_version.to_le_bytes());
+        blob.extend_from_slice(&unpacked_size.to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        blob.extend_from_slice(&17u32.to_le_bytes());
+        blob.extend_from_slice(&[0u8; 8]);
+        blob
+    }
+
+    #[test]
+    fn decompresses_hzip_multi_extent_with_uncompressed_chunk_and_rsa2048() {
+        let c0 = b"first chunk plain bytes";
+        let c1 = b"second chunk compressed payload repeated repeated repeated";
+        let c1_zlib = zlib_compress(c1);
+        let expected: Vec<u8> = [c1.as_slice(), c0.as_slice()].concat();
+
+        // 2 extents => (2 + 1) * 32-byte SHA-256 digests + 256-byte RSA-2048 signature.
+        let blob = build_blob(
+            VDFS4_SHA256_AUTH,
+            VDFS4_COMPR_LAYOUT_VER_06,
+            VDFS4_SIGN_RSA2048,
+            3 * 32 + 256,
+            expected.len() as u64,
+            &[(c0, VDFS4_CHUNK_FLAG_UNCOMPR), (&c1_zlib, 0)],
+            true,
+        );
+
+        let actual = decompress_blob(&blob).expect("hZip blob should decompress");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn decompresses_unauthenticated_and_all_auth_hash_variants() {
+        let payload = b"hello vdfs4 authentication variants";
+        let compressed = zlib_compress(payload);
+
+        for (prefix, sign_type, auth_trailer_bytes) in [
+            (VDFS4_COMPR_DESCR_START, VDFS4_SIGN_NONE, 0),
+            (VDFS4_COMPR_DESCR_START, VDFS4_SIGN_RSA2048, 0),
+            (VDFS4_MD5_AUTH, VDFS4_SIGN_NONE, 2 * 16),
+            (VDFS4_MD5_AUTH, VDFS4_SIGN_RSA1024, 2 * 16 + 128),
+            (VDFS4_SHA1_AUTH, VDFS4_SIGN_RSA1024, 2 * 20 + 128),
+            (VDFS4_SHA256_AUTH, VDFS4_SIGN_NONE, 2 * 32),
+            (VDFS4_SHA256_AUTH, VDFS4_SIGN_RSA1024, 2 * 32 + 128),
+            (VDFS4_SHA256_AUTH, VDFS4_SIGN_RSA2048, 2 * 32 + 256),
+        ] {
+            let blob = build_blob(
+                prefix,
+                VDFS4_COMPR_LAYOUT_VER_06,
+                sign_type,
+                auth_trailer_bytes,
+                payload.len() as u64,
+                &[(&compressed, 0)],
+                false,
             );
-            bail!("Could not locate compressed file descriptor");
-        }
-    };
-    let descr: Vdfs4CompFileDescr = unsafe {
-        std::ptr::read_unaligned(data[descr_offset..].as_ptr() as *const Vdfs4CompFileDescr)
-    };
-
-    if !valid_comp_descr_magic(&descr.magic) {
-        bail!("Invalid compressed file descriptor magic: {:?}", descr.magic);
-    }
-
-    let ctype = detect_compr_type(&descr.magic)
-        .context("unknown compression type in descriptor")?;
-
-    // Samsung-specific "hZip"/"hGzp"/... descriptor: the reference tool
-    // rejects these (magic[0] must be 'C' or 'I') and their extent table is
-    // not in the reference layout. Empirically the whole region before the
-    // descriptor is a single compression stream yielding the full file
-    // (its decompressed length matches the descriptor's unpacked_size).
-    if descr.magic[0] == b'h' {
-        let region = &data[..descr_offset];
-        return decompress_with(region, ctype)
-            .with_context(|| format!("hZip single-stream inflate (len={})", region.len()));
-    }
-
-    let comp_extents_count = descr.extents_num as usize;
-    let extent_struct_size = std::mem::size_of::<Vdfs4CompExtent>();
-
-    // The compressed chunks live at the front of the blob; the comp_extent
-    // table is contiguous immediately *before* the descriptor (at the tail).
-    let table_offset = descr_offset.saturating_sub(comp_extents_count * extent_struct_size);
-
-    // Decompress every chunk and concatenate. The reference tool does not
-    // trust unpacked_size for sizing -- it simply writes each chunk's full
-    // decompressed output -- so we do the same.
-    let mut result = Vec::new();
-    let mut off = table_offset;
-    let mut read = 0usize;
-    while read < comp_extents_count && off + extent_struct_size <= descr_offset {
-        let comp_ext: Vdfs4CompExtent = unsafe {
-            std::ptr::read_unaligned(data[off..].as_ptr() as *const Vdfs4CompExtent)
-        };
-        off += extent_struct_size;
-        read += 1;
-
-        let chunk_len = comp_ext.len_bytes as usize;
-        if chunk_len == 0 {
-            continue;
-        }
-        let start = comp_ext.start as usize;
-        let chunk_end = (start + chunk_len).min(data.len());
-
-        if comp_ext.flags & VDFS4_CHUNK_FLAG_UNCOMPR != 0 {
-            result.extend_from_slice(&data[start..chunk_end]);
-        } else {
-            let chunk = &data[start..chunk_end];
-            let decompressed = decompress_with(chunk, ctype)
-                .with_context(|| format!("decompressing chunk #{} (start={} len={})", read, start, chunk_len))?;
-            result.extend_from_slice(&decompressed);
+            let actual = decompress_blob(&blob)
+                .unwrap_or_else(|e| panic!("prefix={prefix:#x} sign={sign_type}: {e:#}"));
+            assert_eq!(actual, payload);
         }
     }
 
-    Ok(result)
+    #[test]
+    fn decompresses_layout_ver_05_unauthenticated_and_authenticated() {
+        let payload = b"ver05";
+        let compressed = zlib_compress(payload);
+
+        let unauth = build_blob(
+            VDFS4_COMPR_DESCR_START,
+            VDFS4_COMPR_LAYOUT_VER_05,
+            VDFS4_SIGN_NONE,
+            0,
+            payload.len() as u64,
+            &[(&compressed, 0)],
+            false,
+        );
+        assert_eq!(
+            decompress_blob(&unauth).expect("unauth ver 05 should decompress"),
+            payload
+        );
+
+        // Authenticated layout 05 implies a 128-byte RSA-1024 signature.
+        let auth = build_blob(
+            VDFS4_SHA256_AUTH,
+            VDFS4_COMPR_LAYOUT_VER_05,
+            VDFS4_SIGN_RSA1024,
+            2 * 32 + 128,
+            payload.len() as u64,
+            &[(&compressed, 0)],
+            false,
+        );
+        assert_eq!(
+            decompress_blob(&auth).expect("auth ver 05 should decompress"),
+            payload
+        );
+    }
+
+    #[test]
+    fn rejects_encrypted_chunk_instead_of_emitting_ciphertext() {
+        let ciphertext = b"not plaintext";
+        let blob = build_blob(
+            VDFS4_SHA256_AUTH,
+            VDFS4_COMPR_LAYOUT_VER_06,
+            VDFS4_SIGN_NONE,
+            2 * 32,
+            ciphertext.len() as u64,
+            &[(ciphertext, VDFS4_CHUNK_FLAG_ENCRYPTED)],
+            false,
+        );
+        let err = decompress_blob(&blob).expect_err("encrypted chunk must fail");
+        assert!(
+            err.to_string().contains("encrypted"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_extent_and_huge_unpacked_size_without_oom() {
+        let payload = b"small";
+        let compressed = zlib_compress(payload);
+
+        let huge_unpacked = build_blob(
+            VDFS4_SHA256_AUTH,
+            VDFS4_COMPR_LAYOUT_VER_06,
+            VDFS4_SIGN_NONE,
+            2 * 32,
+            u64::MAX,
+            &[(&compressed, 0)],
+            false,
+        );
+        let err = decompress_blob(&huge_unpacked).expect_err("size mismatch must fail");
+        assert!(
+            err.to_string().contains("decompressed size mismatch"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut oob = build_blob(
+            VDFS4_COMPR_DESCR_START,
+            VDFS4_COMPR_LAYOUT_VER_06,
+            VDFS4_SIGN_NONE,
+            0,
+            payload.len() as u64,
+            &[(&compressed, 0)],
+            false,
+        );
+        let ext_start_field = oob.len() - VDFS4_COMPR_FILE_DESC_LEN_06 - 8;
+        oob[ext_start_field..ext_start_field + 8].copy_from_slice(&100u64.to_le_bytes());
+        let err = decompress_blob(&oob).expect_err("out-of-bounds extent must fail");
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_blob_for_layout_ver_05_without_oob_read() {
+        let empty = build_blob(
+            VDFS4_COMPR_DESCR_START,
+            VDFS4_COMPR_LAYOUT_VER_05,
+            VDFS4_SIGN_NONE,
+            0,
+            0,
+            &[],
+            false,
+        );
+        assert_eq!(empty.len(), VDFS4_COMPR_FILE_DESC_LEN_05);
+        assert!(
+            decompress_blob(&empty)
+                .expect("empty ver 05 blob")
+                .is_empty()
+        );
+
+        let too_short = vec![0u8; VDFS4_COMPR_FILE_DESC_LEN_05 - 1];
+        assert!(decompress_blob(&too_short).is_err());
+    }
 }
